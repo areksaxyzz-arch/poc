@@ -1,0 +1,146 @@
+name: ios-attribution-poc
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/ios-attribution-poc.yml"
+      - "poc/mapbox-maps-ios-attribution-poc/**"
+
+jobs:
+  run-poc:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      POC_DIR: poc/mapbox-maps-ios-attribution-poc
+      DERIVED_DATA: ${{ github.workspace }}/DerivedData
+      RESULT_BUNDLE: ${{ runner.temp }}/ios-attribution-poc.xcresult
+      TILEJSON_URL: http://127.0.0.1:8000/osm-malicious.tilejson
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate Mapbox token secret
+        env:
+          MAPBOX_ACCESS_TOKEN: ${{ secrets.MAPBOX_ACCESS_TOKEN }}
+        run: |
+          if [ -z "$MAPBOX_ACCESS_TOKEN" ]; then
+            echo "Missing required MAPBOX_ACCESS_TOKEN secret."
+            exit 1
+          fi
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ${{ env.POC_DIR }}
+        run: xcodegen generate
+
+      - name: Inject Mapbox token into PoC Info.plist
+        env:
+          MAPBOX_ACCESS_TOKEN: ${{ secrets.MAPBOX_ACCESS_TOKEN }}
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :MBXAccessToken $MAPBOX_ACCESS_TOKEN" \
+            "${POC_DIR}/Sources/AttributionRemotePoC/Info.plist"
+
+      - name: Start local TileJSON server
+        working-directory: ${{ env.POC_DIR }}/remote
+        run: |
+          python3 -m http.server 8000 --bind 127.0.0.1 > "${RUNNER_TEMP}/tilejson-server.log" 2>&1 &
+          echo $! > "${RUNNER_TEMP}/tilejson-server.pid"
+          sleep 2
+          curl -fsS "${TILEJSON_URL}" > /dev/null
+
+      - name: Select simulator
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"], text=True)
+          devices = json.loads(raw)["devices"]
+          selected = None
+          for runtime, items in devices.items():
+              if "iOS" not in runtime:
+                  continue
+              for item in items:
+                  if item.get("isAvailable") and item["name"].startswith("iPhone"):
+                      selected = item
+                      break
+              if selected:
+                  break
+          if not selected:
+              raise SystemExit("No available iPhone simulator found.")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"SIMULATOR_NAME={selected['name']}\n")
+              handle.write(f"SIMULATOR_UDID={selected['udid']}\n")
+          print(f"Selected simulator: {selected['name']} ({selected['udid']})")
+          PY
+
+      - name: Boot simulator
+        run: |
+          xcrun simctl boot "${SIMULATOR_UDID}" || true
+          xcrun simctl bootstatus "${SIMULATOR_UDID}" -b
+
+      - name: Build for testing
+        working-directory: ${{ env.POC_DIR }}
+        run: |
+          xcodebuild \
+            -project MapboxMapsAttributionRemotePoC.xcodeproj \
+            -scheme AttributionRemotePoC \
+            -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -derivedDataPath "${DERIVED_DATA}" \
+            CODE_SIGNING_ALLOWED=NO \
+            build-for-testing
+
+      - name: Install helper app
+        run: |
+          HELPER_APP_PATH=$(find "${DERIVED_DATA}" -path "*Debug-iphonesimulator/PocMapboxHelper.app" -print -quit)
+          if [ -z "${HELPER_APP_PATH}" ]; then
+            echo "Failed to locate PocMapboxHelper.app in DerivedData."
+            exit 1
+          fi
+          xcrun simctl install "${SIMULATOR_UDID}" "${HELPER_APP_PATH}"
+
+      - name: Start simulator video recording
+        run: |
+          xcrun simctl io "${SIMULATOR_UDID}" recordVideo "${RUNNER_TEMP}/ios-attribution-poc.mov" > /dev/null 2>&1 &
+          echo $! > "${RUNNER_TEMP}/record-video.pid"
+          sleep 2
+
+      - name: Run XCUITest
+        working-directory: ${{ env.POC_DIR }}
+        env:
+          POC_TILEJSON_URL: ${{ env.TILEJSON_URL }}
+        run: |
+          xcodebuild \
+            -project MapboxMapsAttributionRemotePoC.xcodeproj \
+            -scheme AttributionRemotePoC \
+            -destination "platform=iOS Simulator,id=${SIMULATOR_UDID}" \
+            -derivedDataPath "${DERIVED_DATA}" \
+            -resultBundlePath "${RESULT_BUNDLE}" \
+            test-without-building
+
+      - name: Stop background processes
+        if: always()
+        run: |
+          if [ -f "${RUNNER_TEMP}/record-video.pid" ]; then
+            kill "$(cat "${RUNNER_TEMP}/record-video.pid")" || true
+          fi
+          if [ -f "${RUNNER_TEMP}/tilejson-server.pid" ]; then
+            kill "$(cat "${RUNNER_TEMP}/tilejson-server.pid")" || true
+          fi
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-attribution-poc
+          path: |
+            ${{ env.RESULT_BUNDLE }}
+            ${{ runner.temp }}/ios-attribution-poc.mov
+            ${{ runner.temp }}/tilejson-server.log

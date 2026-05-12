@@ -1,0 +1,59 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/yonaskolb/XcodeGen/master/Docs/ProjectSpec.md
+name: MapboxMapsAttributionRemotePoC
+options:
+  bundleIdPrefix: com.example
+  xcodeVersion: "15.0"
+  minimumXcodeGenVersion: "2.38.0"
+settings:
+  base:
+    SWIFT_VERSION: 5.9
+packages:
+  MapboxMaps:
+    github: mapbox/mapbox-maps-ios
+    exactVersion: 11.23.1
+targets:
+  AttributionRemotePoC:
+    type: application
+    platform: iOS
+    deploymentTarget:
+      iOS: "15.0"
+    sources:
+      - path: Sources/AttributionRemotePoC
+    info:
+      path: Sources/AttributionRemotePoC/Info.plist
+    dependencies:
+      - package: MapboxMaps
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.AttributionRemotePoC
+        TARGETED_DEVICE_FAMILY: "1,2"
+    scheme:
+      testTargets:
+        - AttributionRemotePoCUITests
+  PocMapboxHelper:
+    type: application
+    platform: iOS
+    deploymentTarget:
+      iOS: "15.0"
+    sources:
+      - path: Sources/PocMapboxHelper
+    info:
+      path: Sources/PocMapboxHelper/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.PocMapboxHelper
+        TARGETED_DEVICE_FAMILY: "1,2"
+  AttributionRemotePoCUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget:
+      iOS: "15.0"
+    sources:
+      - path: Sources/PocAttributionUITests
+    dependencies:
+      - target: AttributionRemotePoC
+      - target: PocMapboxHelper
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.AttributionRemotePoCUITests
