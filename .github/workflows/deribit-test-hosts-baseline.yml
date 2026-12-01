@@ -1,0 +1,124 @@
+name: Deribit test-hosts baseline
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-test-hosts-baseline.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      UA: "HackerOne-Security-Research/argareksapatii (low-rate; Deribit test hosts only)"
+    steps:
+      - name: Collect curated HTTP baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-test-hosts"
+          mkdir -p "$OUT/responses"
+
+          cat > "$OUT/hosts.txt" <<'HOSTS'
+          test.deribit.com
+          assets-test.deribit.com
+          history-test.deribit.com
+          streams-test.deribit.com
+          data.test.deribit.com
+          fix-test.deribit.com
+          pb-test.deribit.com
+          por-test.deribit.com
+          test-proxy.deribit.com
+          test.metrics.deribit.com
+          test.tools.deribit.com
+          HOSTS
+
+          cat > "$OUT/paths.txt" <<'PATHS'
+          /
+          /robots.txt
+          /.well-known/security.txt
+          /health
+          /healthz
+          /api/health
+          /metrics
+          PATHS
+
+          : > "$OUT/summary.tsv"
+          while IFS= read -r host; do
+            while IFS= read -r path; do
+              safe_host=$(printf '%s' "$host" | tr '.:' '__')
+              safe_path=$(printf '%s' "$path" | sed 's#^/##; s#[^A-Za-z0-9._-]#_#g')
+              [ -n "$safe_path" ] || safe_path=root
+              name="${safe_host}__${safe_path}"
+              url="https://${host}${path}"
+              code=$(curl -sS --compressed --location --max-redirs 3 \
+                --connect-timeout 10 --max-time 25 --max-filesize 2097152 \
+                -A "$UA" \
+                -D "$OUT/responses/${name}.headers" \
+                -o "$OUT/responses/${name}.body" \
+                -w '%{http_code}' "$url" || true)
+              bytes=$(wc -c < "$OUT/responses/${name}.body" 2>/dev/null || printf 0)
+              type=$(awk -F': ' 'tolower($1)=="content-type"{gsub("\r", "", $2); print $2}' "$OUT/responses/${name}.headers" | tail -n1)
+              final=$(awk 'tolower($1)=="location:"{gsub("\r", ""); print $2}' "$OUT/responses/${name}.headers" | tail -n1)
+              sha=$(sha256sum "$OUT/responses/${name}.body" 2>/dev/null | awk '{print $1}')
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$host" "$path" "$code" "$bytes" "$type" "$final" "$sha" >> "$OUT/summary.tsv"
+              sleep 1
+            done < "$OUT/paths.txt"
+          done < "$OUT/hosts.txt"
+
+          # Compare the public test API through the normal hostname and the dedicated test proxy.
+          for variant in normal proxy_with_test_host; do
+            case "$variant" in
+              normal)
+                url='https://test.deribit.com/api/v2/public/test'
+                extra=()
+                ;;
+              proxy_with_test_host)
+                url='https://test-proxy.deribit.com/api/v2/public/test'
+                extra=(-H 'Host: test.deribit.com')
+                ;;
+            esac
+            code=$(curl -sS --compressed --connect-timeout 10 --max-time 25 \
+              -A "$UA" "${extra[@]}" \
+              -D "$OUT/responses/proxy_${variant}.headers" \
+              -o "$OUT/responses/proxy_${variant}.body" \
+              -w '%{http_code}' "$url" || true)
+            printf '%s\t%s\n' "$variant" "$code" >> "$OUT/proxy-comparison.tsv"
+            sleep 2
+          done
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os, re
+          out = Path(os.environ['RUNNER_TEMP']) / 'deribit-test-hosts'
+          interesting=[]
+          for line in (out/'summary.tsv').read_text().splitlines():
+              host,path,code,bytes_,ctype,location,sha=(line.split('\t')+['']*7)[:7]
+              body=out/'responses'/f"{host.replace('.','_').replace(':','_')}__{(path.lstrip('/') or 'root').replace('/','_')}.body"
+              sample=''
+              if body.exists():
+                  sample=body.read_text('utf-8',errors='replace')[:1000]
+              reasons=[]
+              if code.startswith('2') and path in ('/health','/healthz','/api/health','/metrics'):
+                  reasons.append('sensitive-looking endpoint returned 2xx')
+              if re.search(r'(?i)(password|secret|token|api[_-]?key|private[_-]?key|authorization:|bearer\s+[A-Za-z0-9._-]+)', sample):
+                  reasons.append('security-sensitive term in response sample; manual validation required')
+              if reasons:
+                  interesting.append({'host':host,'path':path,'status':code,'bytes':bytes_,'content_type':ctype,'reasons':reasons,'sample':sample})
+          (out/'interesting.json').write_text(json.dumps(interesting,indent=2),encoding='utf-8')
+          print(f'interesting_candidates={len(interesting)}')
+          PY
+
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-test-hosts.tgz" deribit-test-hosts
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-test-hosts-baseline
+          path: ${{ runner.temp }}/deribit-test-hosts.tgz
+          retention-days: 1
+          if-no-files-found: error
