@@ -1,0 +1,104 @@
+name: Deribit public code-boundary negative controls
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-public-code-boundaries.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check read-only public endpoints with invalid canaries
+        shell: bash
+        env:
+          UA: HackerOne-Security-Research/argareksapatii (low-rate; testnet-only; invalid-code controls)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-public-codes"
+          mkdir -p "$OUT"
+          export OUT UA
+          python3 - <<'PY'
+          import json, os, secrets, time, urllib.error, urllib.request
+          from pathlib import Path
+
+          out=Path(os.environ['OUT'])
+          endpoint='https://test.deribit.com/api/v2/'
+          ua=os.environ['UA']
+          canary='invalid_canary_'+secrets.token_hex(16)
+          methods=[
+              'public/get_withdrawal',
+              'public/get_transfer',
+              'public/lock_account_code_validation',
+              'public/reset_password_code_validation',
+              'public/get_coupon_details',
+          ]
+          variants=[
+              ('missing', {}),
+              ('empty', {'code':''}),
+              ('null', {'code':None}),
+              ('invalid_random', {'code':canary}),
+              ('invalid_unicode', {'code':'invalid-安全-canary'}),
+          ]
+          records=[]
+          request_id=92000
+          for method in methods:
+              for label,params in variants:
+                  request_id += 1
+                  payload={'jsonrpc':'2.0','id':request_id,'method':method,'params':params}
+                  req=urllib.request.Request(endpoint,data=json.dumps(payload,separators=(',',':')).encode(),headers={'Content-Type':'application/json','User-Agent':ua},method='POST')
+                  try:
+                      with urllib.request.urlopen(req,timeout=30) as resp:
+                          status=resp.status; raw=resp.read(1_000_000)
+                  except urllib.error.HTTPError as exc:
+                      status=exc.code; raw=exc.read(1_000_000)
+                  except Exception as exc:
+                      records.append({'method':method,'variant':label,'params':params,'transport_error':f'{type(exc).__name__}: {exc}'})
+                      time.sleep(2); continue
+                  try: body=json.loads(raw)
+                  except Exception: body={'raw':raw.decode('utf-8',errors='replace')[:5000]}
+                  records.append({'method':method,'variant':label,'params':params,'http_status':status,'response':body})
+                  time.sleep(2)
+
+          (out/'responses.json').write_text(json.dumps(records,indent=2,sort_keys=True),encoding='utf-8')
+          summary=[]
+          for rec in records:
+              body=rec.get('response')
+              row={'method':rec['method'],'variant':rec['variant'],'http_status':rec.get('http_status'),'transport_error':rec.get('transport_error')}
+              if isinstance(body,dict):
+                  if isinstance(body.get('error'),dict):
+                      row['error_code']=body['error'].get('code')
+                      row['error_message']=body['error'].get('message')
+                      row['error_data']=body['error'].get('data')
+                  if 'result' in body:
+                      result=body.get('result')
+                      row['has_result']=True
+                      row['result_type']=type(result).__name__
+                      row['result_preview']=str(result)[:500]
+                      # Only flag objects with transaction/account-like fields.
+                      if isinstance(result,dict) and any(k in result for k in ('address','amount','email','currency','other_side_address','transaction_id','username')):
+                          row['data_bearing_result']=True
+              summary.append(row)
+          report={
+              'canary_length':len(canary),
+              'cases':summary,
+              'data_bearing_successes':[{'method':x['method'],'variant':x['variant']} for x in summary if x.get('data_bearing_result')],
+              'note':'No code guessing or confirmation endpoints were used; only missing/empty/fixed-invalid negative controls.'
+          }
+          (out/'summary.json').write_text(json.dumps(report,indent=2,sort_keys=True),encoding='utf-8')
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-public-codes.tgz" deribit-public-codes
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-public-code-boundaries
+          path: ${{ runner.temp }}/deribit-public-codes.tgz
+          retention-days: 1
+          if-no-files-found: error
