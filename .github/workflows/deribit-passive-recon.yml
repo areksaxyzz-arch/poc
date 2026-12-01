@@ -1,0 +1,139 @@
+name: Deribit passive wildcard recon
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-passive-recon.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Install pinned passive enumerator
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL='https://github.com/projectdiscovery/subfinder/releases/download/v2.17.0/subfinder_2.17.0_linux_amd64.zip'
+          SHA='a39c3e5c7a26ef3c430915c4d6cbf7716a00f26769a75e9405aba796142eba37'
+          curl -fL --retry 2 --connect-timeout 15 --max-time 180 "$URL" -o "$RUNNER_TEMP/subfinder.zip"
+          printf '%s  %s\n' "$SHA" "$RUNNER_TEMP/subfinder.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/subfinder.zip" -d "$RUNNER_TEMP/subfinder"
+          chmod +x "$RUNNER_TEMP/subfinder/subfinder"
+
+      - name: Enumerate passive sources and resolve DNS only
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-passive-recon"
+          mkdir -p "$OUT"
+
+          "$RUNNER_TEMP/subfinder/subfinder" -d deribit.com -all -silent \
+            -timeout 20 -max-time 8 -o "$OUT/subfinder.txt" || true
+
+          curl -fsS --connect-timeout 10 --max-time 45 \
+            'https://api.certspotter.com/v1/issuances?domain=deribit.com&include_subdomains=true&expand=dns_names' \
+            -o "$OUT/certspotter.json" || printf '[]' > "$OUT/certspotter.json"
+
+          curl -fsS --connect-timeout 10 --max-time 60 \
+            'https://crt.sh/?q=%25.deribit.com&output=json' \
+            -o "$OUT/crtsh.json" || printf '[]' > "$OUT/crtsh.json"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os
+
+          out = Path(os.environ['RUNNER_TEMP']) / 'deribit-passive-recon'
+          names = {
+              'test.deribit.com', 'pb.deribit.com', 'insights.deribit.com',
+              'tools.deribit.com', 'metrics.deribit.com', 'docs.deribit.com',
+              'assets.deribit.com', 'assets-test.deribit.com',
+              'streams-test.deribit.com', 'history-test.deribit.com',
+          }
+          sf = out / 'subfinder.txt'
+          if sf.exists():
+              names.update(x.strip().lower().rstrip('.') for x in sf.read_text(errors='ignore').splitlines())
+
+          for fn, key in [('certspotter.json', 'dns_names')]:
+              try:
+                  data = json.loads((out / fn).read_text())
+                  for row in data:
+                      for name in row.get(key, []):
+                          names.add(name.lower().lstrip('*.').rstrip('.'))
+              except Exception:
+                  pass
+
+          try:
+              data = json.loads((out / 'crtsh.json').read_text())
+              for row in data:
+                  for name in str(row.get('name_value', '')).splitlines():
+                      names.add(name.lower().lstrip('*.').rstrip('.'))
+          except Exception:
+              pass
+
+          clean = sorted({
+              n for n in names
+              if n == 'deribit.com' or n.endswith('.deribit.com')
+              if '*' not in n and ' ' not in n and '/' not in n
+          })
+          (out / 'hosts.txt').write_text('\n'.join(clean) + '\n')
+          print(f'passive_hosts={len(clean)}')
+          PY
+
+          if ! command -v dig >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq dnsutils
+          fi
+
+          : > "$OUT/dns.tsv"
+          while IFS= read -r host; do
+            cname=$(dig +time=2 +tries=1 +short CNAME "$host" | paste -sd, - || true)
+            a=$(dig +time=2 +tries=1 +short A "$host" | paste -sd, - || true)
+            aaaa=$(dig +time=2 +tries=1 +short AAAA "$host" | paste -sd, - || true)
+            printf '%s\t%s\t%s\t%s\n' "$host" "$cname" "$a" "$aaaa" >> "$OUT/dns.tsv"
+            sleep 0.15
+          done < "$OUT/hosts.txt"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, os, re
+          out = Path(os.environ['RUNNER_TEMP']) / 'deribit-passive-recon'
+          providers = re.compile(
+              r'(github\.io|herokudns\.com|azurewebsites\.net|cloudfront\.net|'
+              r'fastly\.net|vercel\.app|netlify\.(app|com)|storage\.googleapis\.com|'
+              r'amazonaws\.com|readthedocs\.io|zendesk\.com|pantheonsite\.io|'
+              r'wpengine\.com|surge\.sh|ghost\.io)$', re.I
+          )
+          rows, suspicious = [], []
+          for line in (out / 'dns.tsv').read_text().splitlines():
+              host, cname, a, aaaa = (line.split('\t') + ['', '', '', ''])[:4]
+              row = {'host': host, 'cname': cname, 'a': a, 'aaaa': aaaa,
+                     'resolves': bool(cname or a or aaaa)}
+              rows.append(row)
+              for target in filter(None, cname.split(',')):
+                  if providers.search(target.rstrip('.')):
+                      suspicious.append({'host': host, 'cname': target, 'reason': 'third-party CNAME; ownership must be verified safely'})
+          summary = {
+              'hosts_total': len(rows),
+              'hosts_resolving': sum(r['resolves'] for r in rows),
+              'hosts_not_resolving': sum(not r['resolves'] for r in rows),
+              'third_party_cname_hypotheses': suspicious,
+              'note': 'Passive enumeration plus DNS resolution only; no port scan or takeover claim.'
+          }
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True))
+          print(json.dumps(summary, indent=2))
+          PY
+
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-passive-recon.tgz" deribit-passive-recon
+
+      - name: Upload passive recon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-passive-recon
+          path: ${{ runner.temp }}/deribit-passive-recon.tgz
+          retention-days: 1
+          if-no-files-found: error
