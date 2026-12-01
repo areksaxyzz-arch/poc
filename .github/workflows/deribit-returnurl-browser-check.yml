@@ -37,6 +37,18 @@ jobs:
           const fs = require('fs');
           const path = require('path');
 
+          async function clickFirstVisible(locator) {
+            const count = await locator.count();
+            for (let i = 0; i < count; i++) {
+              const item = locator.nth(i);
+              if (await item.isVisible().catch(() => false)) {
+                await item.click({ timeout: 7000 });
+                return i;
+              }
+            }
+            return null;
+          }
+
           (async () => {
             const out = process.env.OUT;
             const browser = await chromium.launch({ headless: true });
@@ -61,8 +73,10 @@ jobs:
                 if (frame === page.mainFrame()) events.push({type: 'navigation', url: frame.url()});
               });
               page.on('request', req => {
-                const u = req.url();
-                if (u.includes('example.com')) events.push({type: 'external_request', url: u});
+                try {
+                  const parsed = new URL(req.url());
+                  if (parsed.hostname === 'example.com') events.push({type: 'external_request', url: req.url()});
+                } catch (_) {}
               });
 
               const url = 'https://test.deribit.com/tfa_setup?returnUrl=' + encodeURIComponent(value);
@@ -76,24 +90,33 @@ jobs:
 
               const beforeUrl = page.url();
               const buttonTexts = await page.locator('button').allTextContents().catch(() => []);
-              const linkTexts = await page.locator('a').allTextContents().catch(() => []);
-              let clicked = false;
+              let firstSkipIndex = null;
+              let confirmSkipIndex = null;
               let clickError = null;
-              const candidates = [
-                page.getByRole('button', {name: /^skip$/i}),
-                page.getByText(/^skip$/i, {exact: true}),
-              ];
-              for (const locator of candidates) {
-                try {
-                  if (await locator.count() && await locator.first().isVisible()) {
-                    clicked = true;
-                    await locator.first().click({ timeout: 5000 });
-                    await page.waitForTimeout(4000);
-                    break;
+              try {
+                firstSkipIndex = await clickFirstVisible(page.getByRole('button', {name: /^skip$/i}));
+                await page.waitForTimeout(1200);
+                const dialogTextVisible = await page.getByText('Do you want to skip 2FA?', {exact: true}).isVisible().catch(() => false);
+                if (dialogTextVisible) {
+                  const dialog = page.locator('[role="dialog"]');
+                  if (await dialog.count()) {
+                    confirmSkipIndex = await clickFirstVisible(dialog.getByRole('button', {name: /^skip$/i}));
                   }
-                } catch (err) {
-                  clickError = String(err);
+                  if (confirmSkipIndex === null) {
+                    const skips = page.getByRole('button', {name: /^skip$/i});
+                    const count = await skips.count();
+                    for (let i = count - 1; i >= 0; i--) {
+                      if (await skips.nth(i).isVisible().catch(() => false)) {
+                        await skips.nth(i).click({timeout: 7000});
+                        confirmSkipIndex = i;
+                        break;
+                      }
+                    }
+                  }
                 }
+                await page.waitForTimeout(5000);
+              } catch (err) {
+                clickError = String(err);
               }
 
               const finalUrl = page.url();
@@ -106,8 +129,8 @@ jobs:
                 navigationError,
                 beforeUrl,
                 buttonTexts,
-                linkTexts,
-                clicked,
+                firstSkipIndex,
+                confirmSkipIndex,
                 clickError,
                 finalUrl,
                 javascriptMarker: marker,
@@ -122,10 +145,12 @@ jobs:
             console.log(JSON.stringify(results.map(r => ({
               name: r.name,
               beforeUrl: r.beforeUrl,
-              clicked: r.clicked,
+              firstSkipIndex: r.firstSkipIndex,
+              confirmSkipIndex: r.confirmSkipIndex,
               finalUrl: r.finalUrl,
               marker: r.javascriptMarker,
               externalRequestObserved: r.externalRequestObserved,
+              clickError: r.clickError,
               navigationError: r.navigationError,
             })), null, 2));
             await browser.close();
