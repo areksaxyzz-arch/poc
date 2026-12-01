@@ -1,0 +1,88 @@
+name: Deribit mobile app-link verification
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-mobile-link-verification.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download official APK and testnet association files
+        shell: bash
+        env:
+          UA: HackerOne-Security-Research/argareksapatii (low-rate; testnet-only; mobile-link verification)
+          APK_SHA256: 90d09fb037d285dfa83384ac8d412984ffc167885e02c8b85ee6551d9097ef81
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-mobile-links"
+          mkdir -p "$OUT"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 300 -A "$UA" \
+            'https://statics.deribit.com/files/deribit-318.apk' -o "$OUT/deribit.apk"
+          printf '%s  %s\n' "$APK_SHA256" "$OUT/deribit.apk" | sha256sum -c -
+
+          fetch() {
+            local name="$1" url="$2"
+            : > "$OUT/${name}.headers"; : > "$OUT/${name}.body"
+            code=$(curl -sS --compressed --connect-timeout 10 --max-time 30 --max-filesize 1048576 \
+              -A "$UA" -D "$OUT/${name}.headers" -o "$OUT/${name}.body" -w '%{http_code}' "$url" || true)
+            printf '%s\t%s\t%s\n' "$name" "$code" "$url" >> "$OUT/requests.tsv"
+            sleep 2
+          }
+          fetch assetlinks 'https://test.deribit.com/.well-known/assetlinks.json'
+          fetch aasa_well_known 'https://test.deribit.com/.well-known/apple-app-site-association'
+          fetch aasa_root 'https://test.deribit.com/apple-app-site-association'
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n1)
+          "$APKSIGNER" verify --verbose --print-certs "$OUT/deribit.apk" > "$OUT/apksigner.txt" 2>&1
+          grep -E 'Signer #[0-9]+ certificate SHA-256 digest|Signer #[0-9]+ certificate DN|Verified using' "$OUT/apksigner.txt" > "$OUT/signing-summary.txt" || true
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, re
+          out=Path(os.environ['RUNNER_TEMP'])/'deribit-mobile-links'
+          requests=[]
+          for line in (out/'requests.tsv').read_text().splitlines():
+              name,status,url=line.split('\t',2)
+              body=(out/f'{name}.body').read_bytes()
+              ctype=''
+              for hline in (out/f'{name}.headers').read_text(errors='replace').splitlines():
+                  if hline.lower().startswith('content-type:'):
+                      ctype=hline.split(':',1)[1].strip()
+              item={'name':name,'status':status,'url':url,'bytes':len(body),'sha256':hashlib.sha256(body).hexdigest(),'content_type':ctype}
+              try:
+                  item['json']=json.loads(body)
+              except Exception:
+                  item['text_preview']=body.decode('utf-8',errors='replace')[:1000]
+              requests.append(item)
+          cert=(out/'signing-summary.txt').read_text(errors='replace')
+          fingerprints=re.findall(r'SHA-256 digest: ([0-9a-fA-F:]+)',cert)
+          package_matches=[]
+          asset=next((r for r in requests if r['name']=='assetlinks'),{})
+          data=asset.get('json')
+          if isinstance(data,list):
+              for statement in data:
+                  target=statement.get('target',{}) if isinstance(statement,dict) else {}
+                  if target.get('package_name')=='com.deribit':
+                      declared=target.get('sha256_cert_fingerprints',[])
+                      package_matches.append({'relation':statement.get('relation'),'declared_fingerprints':declared,'matches_apk':any(d.replace(':','').lower()==a.replace(':','').lower() for d in declared for a in fingerprints)})
+          report={'apk_fingerprints':fingerprints,'requests':requests,'com_deribit_statements':package_matches}
+          (out/'summary.json').write_text(json.dumps(report,indent=2,sort_keys=True),encoding='utf-8')
+          print(json.dumps({'apk_fingerprints':fingerprints,'request_summary':[{k:r.get(k) for k in ('name','status','bytes','content_type')} for r in requests],'com_deribit_statements':package_matches},indent=2,sort_keys=True))
+          PY
+          rm "$OUT/deribit.apk"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-mobile-links.tgz" deribit-mobile-links
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-mobile-link-verification
+          path: ${{ runner.temp }}/deribit-mobile-links.tgz
+          retention-days: 1
+          if-no-files-found: error
