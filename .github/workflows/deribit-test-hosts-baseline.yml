@@ -49,28 +49,29 @@ jobs:
 
           : > "$OUT/summary.tsv"
           while IFS= read -r host; do
-            while IFS= read -r path; do
+            while IFS= read -r req_path; do
               safe_host=$(printf '%s' "$host" | tr '.:' '__')
-              safe_path=$(printf '%s' "$path" | sed 's#^/##; s#[^A-Za-z0-9._-]#_#g')
+              safe_path=$(printf '%s' "$req_path" | sed 's#^/##; s#[^A-Za-z0-9._-]#_#g')
               [ -n "$safe_path" ] || safe_path=root
               name="${safe_host}__${safe_path}"
-              url="https://${host}${path}"
+              url="https://${host}${req_path}"
+              : > "$OUT/responses/${name}.headers"
+              : > "$OUT/responses/${name}.body"
               code=$(curl -sS --compressed --location --max-redirs 3 \
                 --connect-timeout 10 --max-time 25 --max-filesize 2097152 \
                 -A "$UA" \
                 -D "$OUT/responses/${name}.headers" \
                 -o "$OUT/responses/${name}.body" \
                 -w '%{http_code}' "$url" || true)
-              bytes=$(wc -c < "$OUT/responses/${name}.body" 2>/dev/null || printf 0)
-              type=$(awk -F': ' 'tolower($1)=="content-type"{gsub("\r", "", $2); print $2}' "$OUT/responses/${name}.headers" | tail -n1)
-              final=$(awk 'tolower($1)=="location:"{gsub("\r", ""); print $2}' "$OUT/responses/${name}.headers" | tail -n1)
-              sha=$(sha256sum "$OUT/responses/${name}.body" 2>/dev/null | awk '{print $1}')
-              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$host" "$path" "$code" "$bytes" "$type" "$final" "$sha" >> "$OUT/summary.tsv"
+              bytes=$(wc -c < "$OUT/responses/${name}.body")
+              type=$(awk -F': ' 'tolower($1)=="content-type"{gsub("\r", "", $2); print $2}' "$OUT/responses/${name}.headers" | tail -n1 || true)
+              final=$(awk 'tolower($1)=="location:"{gsub("\r", ""); print $2}' "$OUT/responses/${name}.headers" | tail -n1 || true)
+              sha=$(sha256sum "$OUT/responses/${name}.body" | awk '{print $1}')
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$host" "$req_path" "$code" "$bytes" "$type" "$final" "$sha" >> "$OUT/summary.tsv"
               sleep 1
             done < "$OUT/paths.txt"
           done < "$OUT/hosts.txt"
 
-          # Compare the public test API through the normal hostname and the dedicated test proxy.
           for variant in normal proxy_with_test_host; do
             case "$variant" in
               normal)
@@ -82,6 +83,8 @@ jobs:
                 extra=(-H 'Host: test.deribit.com')
                 ;;
             esac
+            : > "$OUT/responses/proxy_${variant}.headers"
+            : > "$OUT/responses/proxy_${variant}.body"
             code=$(curl -sS --compressed --connect-timeout 10 --max-time 25 \
               -A "$UA" "${extra[@]}" \
               -D "$OUT/responses/proxy_${variant}.headers" \
@@ -97,18 +100,18 @@ jobs:
           out = Path(os.environ['RUNNER_TEMP']) / 'deribit-test-hosts'
           interesting=[]
           for line in (out/'summary.tsv').read_text().splitlines():
-              host,path,code,bytes_,ctype,location,sha=(line.split('\t')+['']*7)[:7]
-              body=out/'responses'/f"{host.replace('.','_').replace(':','_')}__{(path.lstrip('/') or 'root').replace('/','_')}.body"
-              sample=''
-              if body.exists():
-                  sample=body.read_text('utf-8',errors='replace')[:1000]
+              host,req_path,code,bytes_,ctype,location,sha=(line.split('\t')+['']*7)[:7]
+              safe_host=host.replace('.','_').replace(':','_')
+              safe_path=re.sub(r'[^A-Za-z0-9._-]','_',req_path.lstrip('/')) or 'root'
+              body=out/'responses'/f'{safe_host}__{safe_path}.body'
+              sample=body.read_text('utf-8',errors='replace')[:2000] if body.exists() else ''
               reasons=[]
-              if code.startswith('2') and path in ('/health','/healthz','/api/health','/metrics'):
+              if code.startswith('2') and req_path in ('/health','/healthz','/api/health','/metrics'):
                   reasons.append('sensitive-looking endpoint returned 2xx')
               if re.search(r'(?i)(password|secret|token|api[_-]?key|private[_-]?key|authorization:|bearer\s+[A-Za-z0-9._-]+)', sample):
                   reasons.append('security-sensitive term in response sample; manual validation required')
               if reasons:
-                  interesting.append({'host':host,'path':path,'status':code,'bytes':bytes_,'content_type':ctype,'reasons':reasons,'sample':sample})
+                  interesting.append({'host':host,'path':req_path,'status':code,'bytes':bytes_,'content_type':ctype,'reasons':reasons,'sample':sample})
           (out/'interesting.json').write_text(json.dumps(interesting,indent=2),encoding='utf-8')
           print(f'interesting_candidates={len(interesting)}')
           PY
