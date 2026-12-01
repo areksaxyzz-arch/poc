@@ -1,0 +1,217 @@
+name: Deribit Android targeted static audit
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-android-static-audit.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      APK_URL: https://statics.deribit.com/files/deribit-318.apk
+      APK_SHA256: 90d09fb037d285dfa83384ac8d412984ffc167885e02c8b85ee6551d9097ef81
+      JADX_URL: https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip
+      JADX_SHA256: 1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3
+      UA: HackerOne-Security-Research/argareksapatii (official public mobile artifact)
+    steps:
+      - name: Download and verify public artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/audit"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 300 -A "$UA" \
+            "$APK_URL" -o "$RUNNER_TEMP/deribit.apk"
+          printf '%s  %s\n' "$APK_SHA256" "$RUNNER_TEMP/deribit.apk" | sha256sum -c -
+
+          curl -fL --retry 2 --connect-timeout 15 --max-time 300 \
+            "$JADX_URL" -o "$RUNNER_TEMP/jadx.zip"
+          printf '%s  %s\n' "$JADX_SHA256" "$RUNNER_TEMP/jadx.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/jadx.zip" -d "$RUNNER_TEMP/tools/jadx"
+          chmod +x "$RUNNER_TEMP/tools/jadx/bin/jadx"
+
+          unzip -p "$RUNNER_TEMP/deribit.apk" assets/index.android.bundle \
+            > "$RUNNER_TEMP/audit/index.android.bundle"
+          unzip -p "$RUNNER_TEMP/deribit.apk" assets/app.config \
+            > "$RUNNER_TEMP/audit/app.config" || true
+          unzip -p "$RUNNER_TEMP/deribit.apk" assets/app.manifest \
+            > "$RUNNER_TEMP/audit/app.manifest" || true
+          file "$RUNNER_TEMP/deribit.apk" "$RUNNER_TEMP/audit/index.android.bundle" \
+            > "$RUNNER_TEMP/audit/file-types.txt"
+          unzip -l "$RUNNER_TEMP/deribit.apk" > "$RUNNER_TEMP/audit/apk-file-list.txt"
+
+      - name: Decode Android resources and app-specific native classes
+        shell: bash
+        env:
+          JAVA_OPTS: -Xmx5g
+        run: |
+          set -euo pipefail
+          JADX="$RUNNER_TEMP/tools/jadx/bin/jadx"
+          APK="$RUNNER_TEMP/deribit.apk"
+          OUT="$RUNNER_TEMP/audit"
+
+          "$JADX" --no-src --threads-count 2 -d "$OUT/resources" "$APK"
+
+          mkdir -p "$OUT/native-selected"
+          for cls in \
+            com.deribit.MainActivity \
+            com.deribit.MainApplication \
+            expo.modules.updates.UpdatesController \
+            expo.modules.updates.UpdatesConfiguration; do
+            safe=$(printf '%s' "$cls" | tr '.' '_')
+            "$JADX" --no-res --single-class "$cls" \
+              --single-class-output "$OUT/native-selected/${safe}.java" \
+              "$APK" > "$OUT/native-selected/${safe}.log" 2>&1 || true
+          done
+
+          find "$OUT/resources" -type f -maxdepth 6 -printf '%P\n' | sort \
+            > "$OUT/resource-file-list.txt"
+          find "$OUT/resources" -type f \( -name 'AndroidManifest.xml' -o -name '*network*security*.xml' -o -name '*backup*.xml' -o -name 'strings.xml' \) \
+            -print > "$OUT/security-resource-paths.txt"
+
+      - name: Disassemble and decompile Hermes bytecode
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check \
+            'git+https://github.com/P1sec/hermes-dec.git@0.1.8'
+          BUNDLE="$RUNNER_TEMP/audit/index.android.bundle"
+          hbc-file-parser "$BUNDLE" > "$RUNNER_TEMP/audit/hermes-header.txt"
+          hbc-disassembler "$BUNDLE" "$RUNNER_TEMP/audit/index.android.hasm"
+          hbc-decompiler "$BUNDLE" "$RUNNER_TEMP/audit/index.android.decompiled.js"
+
+      - name: Extract security-relevant contexts
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/audit"
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import re
+          import xml.etree.ElementTree as ET
+
+          out = Path(__import__('os').environ['RUNNER_TEMP']) / 'audit'
+          keywords = [
+              '/account/', '/withdraw', '/action', 'confirm_withdrawal',
+              'confirm_transfer', 'activate_account', 'reset_password',
+              'getInitialURL', 'addEventListener', 'Linking', 'openURL',
+              'client_secret', 'refresh_token', 'access_token', 'SecureStore',
+              'MMKV', 'private/withdraw', 'private/transfer', 'list_api_keys',
+              'exchange_token', 'fork_token', 'subaccount', 'security_key',
+              'api_key', 'deeplink', 'deepLink', 'intent', 'redirect_uri',
+          ]
+          patterns = [re.compile(re.escape(k), re.I) for k in keywords]
+
+          def contexts(src: Path, dst: Path, radius=18, max_hits=700):
+              lines = src.read_text('utf-8', errors='replace').splitlines()
+              hits = []
+              for i, line in enumerate(lines):
+                  matched = [k for k, p in zip(keywords, patterns) if p.search(line)]
+                  if matched:
+                      hits.append((i, matched))
+                      if len(hits) >= max_hits:
+                          break
+              merged = []
+              for i, matched in hits:
+                  start, end = max(0, i-radius), min(len(lines), i+radius+1)
+                  if merged and start <= merged[-1][1] + 1:
+                      merged[-1] = (merged[-1][0], max(merged[-1][1], end), merged[-1][2] | set(matched))
+                  else:
+                      merged.append((start, end, set(matched)))
+              with dst.open('w', encoding='utf-8') as f:
+                  f.write(f'SOURCE={src.name}\nHITS={len(hits)}\nBLOCKS={len(merged)}\n\n')
+                  for n, (start, end, matched) in enumerate(merged, 1):
+                      f.write(f'===== BLOCK {n} lines {start+1}-{end}; keywords={sorted(matched)} =====\n')
+                      for j in range(start, end):
+                          f.write(f'{j+1:09d}: {lines[j]}\n')
+                      f.write('\n')
+              return {'source': src.name, 'hits': len(hits), 'blocks': len(merged)}
+
+          summary = []
+          for name in ('index.android.decompiled.js', 'index.android.hasm'):
+              src = out / name
+              if src.exists():
+                  summary.append(contexts(src, out / f'{name}.contexts.txt'))
+
+          manifest_candidates = list((out / 'resources').rglob('AndroidManifest.xml'))
+          manifest_report = {'candidates': [str(p.relative_to(out)) for p in manifest_candidates]}
+          android_ns = '{http://schemas.android.com/apk/res/android}'
+          if manifest_candidates:
+              manifest = manifest_candidates[0]
+              try:
+                  root = ET.parse(manifest).getroot()
+                  app = root.find('application')
+                  manifest_report['package'] = root.attrib.get('package')
+                  manifest_report['uses_permissions'] = [
+                      e.attrib.get(android_ns + 'name')
+                      for e in root.findall('uses-permission')
+                  ]
+                  components = []
+                  if app is not None:
+                      manifest_report['application'] = {
+                          k.split('}')[-1]: v for k, v in app.attrib.items()
+                          if k.endswith(('allowBackup', 'debuggable', 'usesCleartextTraffic',
+                                         'networkSecurityConfig', 'fullBackupContent',
+                                         'dataExtractionRules', 'taskAffinity'))
+                      }
+                      for tag in ('activity', 'activity-alias', 'service', 'receiver', 'provider'):
+                          for e in app.findall(tag):
+                              filters = []
+                              for intent in e.findall('intent-filter'):
+                                  filters.append({
+                                      'actions': [x.attrib.get(android_ns+'name') for x in intent.findall('action')],
+                                      'categories': [x.attrib.get(android_ns+'name') for x in intent.findall('category')],
+                                      'data': [
+                                          {k.split('}')[-1]: v for k, v in x.attrib.items()}
+                                          for x in intent.findall('data')
+                                      ],
+                                      'autoVerify': intent.attrib.get(android_ns+'autoVerify'),
+                                  })
+                              exported = e.attrib.get(android_ns+'exported')
+                              if exported == 'true' or filters:
+                                  components.append({
+                                      'type': tag,
+                                      'name': e.attrib.get(android_ns+'name'),
+                                      'exported': exported,
+                                      'permission': e.attrib.get(android_ns+'permission'),
+                                      'grantUriPermissions': e.attrib.get(android_ns+'grantUriPermissions'),
+                                      'launchMode': e.attrib.get(android_ns+'launchMode'),
+                                      'taskAffinity': e.attrib.get(android_ns+'taskAffinity'),
+                                      'intentFilters': filters,
+                                  })
+                      manifest_report['exported_or_filtered_components'] = components
+              except Exception as exc:
+                  manifest_report['parse_error'] = f'{type(exc).__name__}: {exc}'
+
+          (out / 'manifest-security-summary.json').write_text(
+              json.dumps(manifest_report, indent=2, sort_keys=True), encoding='utf-8')
+          (out / 'context-summary.json').write_text(
+              json.dumps(summary, indent=2), encoding='utf-8')
+          PY
+
+          find "$OUT/resources" "$OUT/native-selected" -type f -print0 \
+            | xargs -0 grep -nEi \
+              'exported|BROWSABLE|usesCleartextTraffic|networkSecurityConfig|allowBackup|WebView|setJavaScriptEnabled|addJavascriptInterface|onNewIntent|getDataString|Linking|SecureStore|MMKV|access_token|refresh_token|client_secret|/withdraw|/action' \
+              > "$OUT/native-and-resource-grep.txt" || true
+
+          strings -a -n 6 "$OUT/index.android.bundle" \
+            | grep -Ei 'withdraw|/action|confirm_transfer|activate_account|reset_password|getInitialURL|SecureStore|MMKV|access_token|refresh_token|client_secret|list_api_keys|exchange_token|fork_token|subaccount|redirect_uri' \
+            > "$OUT/hermes-relevant-strings.txt" || true
+
+          rm -f "$OUT/index.android.bundle"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-android-static-audit.tgz" audit
+          du -h "$RUNNER_TEMP/deribit-android-static-audit.tgz"
+
+      - name: Upload compact static-audit evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-android-static-audit
+          path: ${{ runner.temp }}/deribit-android-static-audit.tgz
+          retention-days: 1
+          if-no-files-found: error
