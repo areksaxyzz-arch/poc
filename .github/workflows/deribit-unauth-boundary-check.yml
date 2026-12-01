@@ -1,0 +1,175 @@
+name: Deribit unauthenticated boundary checks
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-unauth-boundary-check.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Run curated read-only REST and WebSocket negative controls
+        shell: bash
+        env:
+          UA: HackerOne-Security-Research/argareksapatii (low-rate; testnet-only; unauthenticated negative controls)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-boundary"
+          mkdir -p "$OUT"
+          export OUT UA
+          python3 -m pip install --disable-pip-version-check 'websockets==15.0.1'
+
+          python3 - <<'PY'
+          import asyncio
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          out = Path(os.environ['OUT'])
+          ua = os.environ['UA']
+          endpoint = 'https://test.deribit.com/api/v2/'
+
+          methods = [
+              ('private/get_account_summary', {'currency': 'BTC', 'extended': False}),
+              ('private/get_account_summaries', {'extended': False}),
+              ('private/get_subaccounts', {'with_portfolio': True}),
+              ('private/list_api_keys', {}),
+              ('private/get_authorized_apps', {}),
+              ('private/list_security_keys', {}),
+              ('private/get_security_keys_status', {}),
+              ('private/get_access_log', {'count': 1}),
+              ('private/get_address_book', {'currency': 'BTC', 'type': 'withdrawal'}),
+              ('private/get_deposits', {'currency': 'BTC', 'count': 1}),
+              ('private/get_withdrawals', {'currency': 'BTC', 'count': 1}),
+              ('private/get_transfers', {'currency': 'BTC', 'count': 1}),
+              ('private/get_positions', {'currency': 'BTC'}),
+              ('private/get_open_orders_by_currency', {'currency': 'BTC'}),
+              ('private/get_user_trades_by_currency', {'currency': 'BTC', 'count': 1}),
+              ('private/get_block_trade_requests', {}),
+              ('private/account_settings', {}),
+              ('private/get_email_language', {}),
+              ('private/get_secondary_email', {}),
+              ('private/get_banned_country_state', {}),
+              ('private/get_user_locks', {}),
+              ('private/get_impersonate_settings', {}),
+              ('private/get_daily_withdrawal_limit', {'currency': 'BTC'}),
+              ('private/chat_get_account_summary', {}),
+              ('/private/kv/list', {}),
+              ('/private/get_remembered_secure_devices', {}),
+          ]
+
+          results = []
+          for index, (method, params) in enumerate(methods, 7001):
+              payload = {'jsonrpc': '2.0', 'id': index, 'method': method, 'params': params}
+              body = json.dumps(payload, separators=(',', ':')).encode()
+              req = urllib.request.Request(
+                  endpoint,
+                  data=body,
+                  headers={'Content-Type': 'application/json', 'User-Agent': ua},
+                  method='POST',
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=25) as response:
+                      raw = response.read(1_000_000)
+                      status = response.status
+              except urllib.error.HTTPError as exc:
+                  status = exc.code
+                  raw = exc.read(1_000_000)
+              except Exception as exc:
+                  results.append({'method': method, 'transport_error': f'{type(exc).__name__}: {exc}'})
+                  time.sleep(1)
+                  continue
+              try:
+                  parsed = json.loads(raw)
+              except Exception:
+                  parsed = {'raw': raw.decode('utf-8', errors='replace')[:4000]}
+              result = {'method': method, 'http_status': status, 'response': parsed}
+              # Flag only apparent data-bearing success, never declare a vulnerability automatically.
+              if isinstance(parsed, dict):
+                  value = parsed.get('result', None)
+                  result['apparent_success'] = value is not None and not (
+                      isinstance(value, dict) and value.get('security_key_authorization_required') is True
+                  )
+                  if isinstance(parsed.get('error'), dict):
+                      result['error_code'] = parsed['error'].get('code')
+              results.append(result)
+              time.sleep(1)
+
+          (out / 'rest-negative-controls.json').write_text(
+              json.dumps(results, indent=2, sort_keys=True), encoding='utf-8'
+          )
+
+          async def websocket_checks():
+              import websockets
+              uri = 'wss://test.deribit.com/ws/api/v2'
+              channels = [
+                  'user.orders.any.any.raw',
+                  'user.trades.any.any.raw',
+                  'user.portfolio.any',
+                  'user.changes.any.any.raw',
+                  'user.access_log',
+                  'user.mmp_trigger.any',
+              ]
+              records = []
+              for idx, channel in enumerate(channels, 8001):
+                  request = {
+                      'jsonrpc': '2.0',
+                      'id': idx,
+                      'method': 'private/subscribe',
+                      'params': {'channels': [channel]},
+                  }
+                  record = {'channel': channel, 'request': request}
+                  try:
+                      async with websockets.connect(
+                          uri,
+                          additional_headers={'User-Agent': ua},
+                          open_timeout=15,
+                          close_timeout=5,
+                          max_size=1_000_000,
+                      ) as ws:
+                          await ws.send(json.dumps(request, separators=(',', ':')))
+                          raw = await asyncio.wait_for(ws.recv(), timeout=10)
+                          try:
+                              record['response'] = json.loads(raw)
+                          except Exception:
+                              record['response_raw'] = str(raw)[:4000]
+                  except Exception as exc:
+                      record['transport_error'] = f'{type(exc).__name__}: {exc}'
+                  records.append(record)
+                  await asyncio.sleep(1)
+              return records
+
+          ws_results = asyncio.run(websocket_checks())
+          (out / 'websocket-negative-controls.json').write_text(
+              json.dumps(ws_results, indent=2, sort_keys=True), encoding='utf-8'
+          )
+
+          summary = {
+              'rest_methods': len(results),
+              'rest_apparent_successes': [r['method'] for r in results if r.get('apparent_success')],
+              'rest_error_codes': {r['method']: r.get('error_code') for r in results},
+              'websocket_channels': len(ws_results),
+              'note': 'All checks were unauthenticated, read-only, low-rate, and testnet-only. Apparent success requires manual validation.'
+          }
+          (out / 'summary.json').write_text(json.dumps(summary, indent=2, sort_keys=True))
+          print(json.dumps(summary, indent=2, sort_keys=True))
+          PY
+
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-boundary.tgz" deribit-boundary
+
+      - name: Upload negative-control evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-unauth-boundary-checks
+          path: ${{ runner.temp }}/deribit-boundary.tgz
+          retention-days: 1
+          if-no-files-found: error
