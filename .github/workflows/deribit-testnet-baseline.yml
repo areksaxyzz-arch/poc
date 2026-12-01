@@ -1,4 +1,4 @@
-name: Deribit testnet baseline (encrypted)
+name: Deribit testnet baseline
 
 on:
   workflow_dispatch:
@@ -9,25 +9,20 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: deribit-testnet-baseline
-  cancel-in-progress: false
+env:
+  UA: "HackerOne-Security-Research/argareksapatii (low-rate; testnet-only)"
 
 jobs:
   probe:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      UA: "HackerOne-Security-Research/argareksapatii (low-rate; testnet-only)"
-      OUT: "${{ runner.temp }}/deribit-audit"
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Run allowlisted low-rate baseline
+      - name: Collect allowlisted low-rate baseline
         shell: bash
         run: |
           set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-audit"
+          export OUT
           mkdir -p "$OUT/http" "$OUT/assets"
 
           fetch() {
@@ -71,9 +66,7 @@ jobs:
             'https://test.deribit.com/api/v2/' > "$OUT/http/api_options.status" || true
           sleep 2
 
-          cat > "$OUT/public-test.json" <<'JSON'
-          {"jsonrpc":"2.0","id":9001,"method":"public/test","params":{}}
-          JSON
+          printf '%s' '{"jsonrpc":"2.0","id":9001,"method":"public/test","params":{}}' > "$OUT/public-test.json"
           curl -sS --compressed --connect-timeout 10 --max-time 25 \
             -A "$UA" -H 'Content-Type: application/json' \
             --data-binary "@$OUT/public-test.json" \
@@ -87,9 +80,9 @@ jobs:
           from html.parser import HTMLParser
           from pathlib import Path
           from urllib.parse import urljoin, urlparse
-          import hashlib
+          import hashlib, os
 
-          out = Path(__import__('os').environ['OUT'])
+          out = Path(os.environ['OUT'])
           allowed = {'test.deribit.com', 'assets-test.deribit.com'}
           bases = {
               'root': 'https://test.deribit.com/',
@@ -131,9 +124,8 @@ jobs:
                   digest = hashlib.sha256(clean.encode()).hexdigest()[:20]
                   found.append((digest, clean))
 
-          found = found[:60]
           with (out / 'asset-urls.tsv').open('w', encoding='utf-8') as f:
-              for digest, url in found:
+              for digest, url in found[:60]:
                   f.write(f'{digest}\t{url}\n')
           PY
 
@@ -167,55 +159,13 @@ jobs:
           (out / 'metadata.json').write_text(json.dumps(meta, indent=2), encoding='utf-8')
           PY
 
-          echo "Baseline collection complete; response contents are not printed."
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-audit.tgz" deribit-audit
           echo "Collected files: $(find "$OUT" -type f | wc -l)"
 
-      - name: Encrypt evidence bundle
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > "${RUNNER_TEMP}/audit-cert.pem" <<'CERT'
-          -----BEGIN CERTIFICATE-----
-          MIIENzCCAp+gAwIBAgIUDPKDYIpCsLvvmeLr05rEATgJMAwwDQYJKoZIhvcNAQEL
-          BQAwKzEpMCcGA1UEAwwgZGVyaWJpdC10ZXN0bmV0LWF1ZGl0LTIwMjYtMTItMDEw
-          HhcNMjYxMjAxMDgwMTE3WhcNMjYxMjAzMDgwMTE3WjArMSkwJwYDVQQDDCBkZXJp
-          Yml0LXRlc3RuZXQtYXVkaXQtMjAyNi0xMi0wMTCCAaIwDQYJKoZIhvcNAQEBBQAD
-          ggGPADCCAYoCggGBAMQSydzpNcS3AXGNs150+Hbro9geSF43FUu/39x0IMeb0A3w
-          YvTxo+sOL5rDXLZNEsVd99E9LPtfc2DedJaCm8KKP7ncd7o7tz8XRhZrLtiyaIn0
-          ejK5UBXp28OczBopTpN6V/Znuz++Y+HQVR6367m8VhzQX4B3Bg5/AXwgaRykER27
-          ojaMxqYjn7DaSiDKD38QRz/AJQDPBtn8u8IJohjst7WFpxkg3V7tH6MJaFSzLvQd
-          WxT9jXkmpWZyT6vnDnkg7xZLZBvOEUpaHR4FFkkeZewTlngynXKc16JrGXbfEGYy
-          u9XOLkLFYNMIP9cCbwE9P6wk2hyeEUmgljpITKpsdcG++lThmAHR6V6e/CjQ87G3
-          XeYRHqiGrc2bOFm7Gj5r0SBYMKXLOtsaldj9tRvB/IX0UUoOXTBNfWBoMjdVZGGM
-          nk2Di6nOLd54JO5nsZCBXBG/YsFRqJiM0+xqorp/n/fHkaoKvj7OfjVdDCSOK4HS
-          RQFIfhJr8EjgYa98wwIDAQABo1MwUTAdBgNVHQ4EFgQUqYT7hgELRQ9bsthxD0kh
-          2r1TRwMwHwYDVR0jBBgwFoAUqYT7hgELRQ9bsthxD0kh2r1TRwMwDwYDVR0TAQH/
-          BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAYEAFU0S0MtF2iobl3yEVRZYbD769u2g
-          XhIpI761LhDluJB81zarU9F3x4JZH7/q5Yad8m32P50tkhYWjf4+jDtauJkURbur
-          Q/Gufj+M11So7QCaQL8ynrIsK2dC86r//IGphh+6MqGAieuwnTTPKSJLiPZQ9vzj
-          GoFA3h1usSj3Q5b2qKeMcGAHA44QJWcLqSwfkpc413IiEdiavj33mnGTEHnnhBDh
-          w+09emTECL+xoVsLUlhdud/sf54KMl0aCysFDw5tsA2dMJXjHUA6y+Xm0bhZDz6P
-          7wmi3inOlX+VxiOrKvj3gXFhh/H+PPllmrNM/Xkhb5q5C74sVrwAyfbEvnnQgDjm
-          jTcZZVEPwW/i5U6ZDdH8Ytv4unGwfC15IPnlbb8HgtOopyGxGFuWY6LSXfmeptwm
-          30k8n8Z3ycRpwVlu6k7KJHIqGYRKic0gxCzW4nj0xF5gVqArSx4fVBW6mDBK3i+e
-          WFTyalAnDI9dDaFUVW43i0SjadGMSNBVosrZ
-          -----END CERTIFICATE-----
-          CERT
-
-          tar -C "${RUNNER_TEMP}" -czf "${RUNNER_TEMP}/deribit-audit.tgz" deribit-audit
-          openssl cms -encrypt -binary -aes256 -outform DER \
-            -in "${RUNNER_TEMP}/deribit-audit.tgz" \
-            -out "${RUNNER_TEMP}/deribit-audit.cms" \
-            "${RUNNER_TEMP}/audit-cert.pem"
-          sha256sum "${RUNNER_TEMP}/deribit-audit.cms" > "${RUNNER_TEMP}/deribit-audit.cms.sha256"
-          rm -rf "$OUT" "${RUNNER_TEMP}/deribit-audit.tgz" "${RUNNER_TEMP}/audit-cert.pem"
-
-      - name: Upload encrypted artifact only
+      - name: Upload evidence bundle
         uses: actions/upload-artifact@v4
         with:
-          name: deribit-testnet-baseline-encrypted
-          path: |
-            ${{ runner.temp }}/deribit-audit.cms
-            ${{ runner.temp }}/deribit-audit.cms.sha256
+          name: deribit-testnet-baseline
+          path: ${{ runner.temp }}/deribit-audit.tgz
           retention-days: 1
           if-no-files-found: error
