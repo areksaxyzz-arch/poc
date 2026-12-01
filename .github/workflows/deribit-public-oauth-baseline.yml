@@ -1,0 +1,100 @@
+name: Deribit public OAuth baseline
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-public-oauth-baseline.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Collect public OAuth redirect responses
+        shell: bash
+        env:
+          UA: HackerOne-Security-Research/argareksapatii (low-rate; testnet-only; OAuth baseline)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-oauth"
+          mkdir -p "$OUT"
+          export OUT UA
+          python3 - <<'PY'
+          import json, os, time, urllib.error, urllib.request
+          from pathlib import Path
+
+          out=Path(os.environ['OUT'])
+          endpoint='https://test.deribit.com/api/v2/'
+          ua=os.environ['UA']
+          cases=[]
+          for provider in ('google','apple','coinbase'):
+              for seq in range(3):
+                  cases.append(('public/get_oauth_redirect_url', {'provider':provider}, f'{provider}_{seq+1}'))
+          cases += [
+              ('public/get_oauth_redirect_url', {'provider':'unknown'}, 'unknown_provider'),
+              ('public/get_oauth_redirect_url', {}, 'missing_provider'),
+              ('public/get_oauth_redirect_url', {'provider':'google','redirect_uri':'https://example.com/deribit-oauth-canary'}, 'google_extra_redirect_uri'),
+              ('public/get_oauth_redirect_url', {'provider':'google','return_url':'https://example.com/deribit-oauth-canary'}, 'google_extra_return_url'),
+              ('public/get_identity_provider_redirect_url', {'provider':'okta'}, 'identity_okta'),
+              ('public/get_identity_provider_redirect_url', {'provider':'coinbase'}, 'identity_coinbase'),
+              ('public/get_identity_provider_redirect_url', {'provider':'okta','redirect_uri':'https://example.com/deribit-oauth-canary'}, 'identity_extra_redirect_uri'),
+          ]
+
+          records=[]
+          for idx,(method,params,name) in enumerate(cases,91001):
+              payload={'jsonrpc':'2.0','id':idx,'method':method,'params':params}
+              req=urllib.request.Request(endpoint,data=json.dumps(payload,separators=(',',':')).encode(),headers={'Content-Type':'application/json','User-Agent':ua},method='POST')
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as resp:
+                      status=resp.status; raw=resp.read(1_000_000)
+              except urllib.error.HTTPError as exc:
+                  status=exc.code; raw=exc.read(1_000_000)
+              except Exception as exc:
+                  records.append({'name':name,'method':method,'params':params,'transport_error':f'{type(exc).__name__}: {exc}'})
+                  time.sleep(2); continue
+              try: body=json.loads(raw)
+              except Exception: body={'raw':raw.decode('utf-8',errors='replace')[:5000]}
+              records.append({'name':name,'method':method,'params':params,'http_status':status,'response':body})
+              time.sleep(2)
+
+          (out/'responses.json').write_text(json.dumps(records,indent=2,sort_keys=True),encoding='utf-8')
+
+          # Summarize URL origins and token uniqueness without treating anomalies as vulnerabilities.
+          from urllib.parse import urlparse, parse_qs
+          summary=[]
+          values={'state_code':[],'pkce_code':[]}
+          for rec in records:
+              body=rec.get('response',{})
+              result=body.get('result') if isinstance(body,dict) else None
+              row={'name':rec['name'],'method':rec['method'],'http_status':rec.get('http_status')}
+              if isinstance(result,dict):
+                  for key in ('state_code','pkce_code'):
+                      val=result.get(key)
+                      if isinstance(val,str):
+                          values[key].append(val)
+                          row[key+'_length']=len(val)
+                  url=result.get('redirect_url')
+                  if isinstance(url,str):
+                      parsed=urlparse(url)
+                      row.update({'redirect_scheme':parsed.scheme,'redirect_host':parsed.hostname,'redirect_path':parsed.path,'redirect_query_keys':sorted(parse_qs(parsed.query).keys()),'contains_example_canary':'example.com' in url})
+              if isinstance(body,dict) and isinstance(body.get('error'),dict):
+                  row['error_code']=body['error'].get('code')
+                  row['error_message']=body['error'].get('message')
+              summary.append(row)
+          uniqueness={k:{'count':len(v),'unique':len(set(v)),'lengths':sorted(set(map(len,v)))} for k,v in values.items()}
+          (out/'summary.json').write_text(json.dumps({'cases':summary,'uniqueness':uniqueness},indent=2,sort_keys=True),encoding='utf-8')
+          print(json.dumps({'uniqueness':uniqueness,'cases':summary},indent=2,sort_keys=True))
+          PY
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-oauth.tgz" deribit-oauth
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-public-oauth-baseline
+          path: ${{ runner.temp }}/deribit-oauth.tgz
+          retention-days: 1
+          if-no-files-found: error
