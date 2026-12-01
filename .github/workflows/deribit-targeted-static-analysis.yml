@@ -1,0 +1,63 @@
+name: Deribit targeted static analysis
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-targeted-static-analysis.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UA: "HackerOne-Security-Research/argareksapatii (low-rate; testnet-only)"
+    steps:
+      - name: Fetch allowlisted public resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-targeted"
+          mkdir -p "$OUT"
+
+          fetch() {
+            local name="$1"
+            local url="$2"
+            local code
+            case "$url" in
+              https://test.deribit.com/*|https://docs.deribit.com/*) ;;
+              *) echo "Blocked non-allowlisted URL: $url" >&2; exit 1 ;;
+            esac
+            code=$(curl -sS --compressed \
+              --connect-timeout 10 --max-time 60 --max-filesize 20971520 \
+              -A "$UA" \
+              -D "$OUT/${name}.headers" \
+              -o "$OUT/${name}.body" \
+              -w '%{http_code}' "$url" || true)
+            printf '%s\t%s\t%s\n' "$name" "$code" "$url" >> "$OUT/requests.tsv"
+            sleep 2
+          }
+
+          fetch screen_account "https://test.deribit.com/assets/ScreenAccount-DKM16xRO.js"
+          fetch screen_block_rfqs "https://test.deribit.com/assets/ScreenBlockRfqs-DR5er013.js"
+          fetch screen_brokerage "https://test.deribit.com/assets/ScreenBrokerage-CeIEo01E.js"
+          fetch account_id_tag "https://test.deribit.com/assets/AccountIdTag-jNfUuA7t.js"
+          fetch screen_dashboard "https://test.deribit.com/assets/ScreenDashboard-BTctU94A.js"
+          fetch api_services "https://test.deribit.com/api/v2/public/services"
+          fetch api_console_spec "https://test.deribit.com/api_console/static/deribit_api_v2.json"
+          fetch official_openapi "https://docs.deribit.com/specifications/deribit_openapi.json"
+          fetch official_asyncapi "https://docs.deribit.com/specifications/deribit_asyncapi.json"
+
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-targeted.tgz" deribit-targeted
+          cat "$OUT/requests.tsv"
+
+      - name: Upload collection
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-targeted-static-analysis
+          path: ${{ runner.temp }}/deribit-targeted.tgz
+          retention-days: 1
+          if-no-files-found: error
