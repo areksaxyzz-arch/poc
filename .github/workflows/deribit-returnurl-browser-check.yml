@@ -1,0 +1,147 @@
+name: Deribit returnUrl browser checks
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-returnurl-browser-check.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  browser-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install pinned Playwright
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund playwright@1.56.1
+          npx playwright install --with-deps chromium
+
+      - name: Exercise unauthenticated route with harmless canaries
+        shell: bash
+        env:
+          USER_AGENT: HackerOne-Security-Research/argareksapatii (testnet-only; returnUrl canary)
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/deribit-returnurl"
+          mkdir -p "$OUT"
+          export OUT
+          cat > "$RUNNER_TEMP/check-returnurl.js" <<'JS'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+          const path = require('path');
+
+          (async () => {
+            const out = process.env.OUT;
+            const browser = await chromium.launch({ headless: true });
+            const cases = [
+              ['same_origin', '/futures/BTC-PERPETUAL'],
+              ['absolute_external', 'https://example.com/deribit-returnurl-canary'],
+              ['scheme_relative_external', '//example.com/deribit-returnurl-canary'],
+              ['javascript_canary', 'javascript:window.__DERIBIT_RETURNURL_CANARY__=1'],
+            ];
+            const results = [];
+
+            for (const [name, value] of cases) {
+              const context = await browser.newContext({
+                userAgent: process.env.USER_AGENT,
+                serviceWorkers: 'block',
+              });
+              const page = await context.newPage();
+              const events = [];
+              page.on('console', msg => events.push({type: 'console', text: msg.text()}));
+              page.on('pageerror', err => events.push({type: 'pageerror', text: String(err)}));
+              page.on('framenavigated', frame => {
+                if (frame === page.mainFrame()) events.push({type: 'navigation', url: frame.url()});
+              });
+              page.on('request', req => {
+                const u = req.url();
+                if (u.includes('example.com')) events.push({type: 'external_request', url: u});
+              });
+
+              const url = 'https://test.deribit.com/tfa_setup?returnUrl=' + encodeURIComponent(value);
+              let navigationError = null;
+              try {
+                await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+                await page.waitForTimeout(5000);
+              } catch (err) {
+                navigationError = String(err);
+              }
+
+              const beforeUrl = page.url();
+              const buttonTexts = await page.locator('button').allTextContents().catch(() => []);
+              const linkTexts = await page.locator('a').allTextContents().catch(() => []);
+              let clicked = false;
+              let clickError = null;
+              const candidates = [
+                page.getByRole('button', {name: /^skip$/i}),
+                page.getByText(/^skip$/i, {exact: true}),
+              ];
+              for (const locator of candidates) {
+                try {
+                  if (await locator.count() && await locator.first().isVisible()) {
+                    clicked = true;
+                    await locator.first().click({ timeout: 5000 });
+                    await page.waitForTimeout(4000);
+                    break;
+                  }
+                } catch (err) {
+                  clickError = String(err);
+                }
+              }
+
+              const finalUrl = page.url();
+              const marker = await page.evaluate(() => Boolean(window.__DERIBIT_RETURNURL_CANARY__)).catch(() => false);
+              const bodyText = await page.locator('body').innerText().catch(() => '');
+              await page.screenshot({path: path.join(out, `${name}.png`), fullPage: true}).catch(() => {});
+              results.push({
+                name,
+                returnUrl: value,
+                navigationError,
+                beforeUrl,
+                buttonTexts,
+                linkTexts,
+                clicked,
+                clickError,
+                finalUrl,
+                javascriptMarker: marker,
+                externalRequestObserved: events.some(e => e.type === 'external_request'),
+                events,
+                bodyText: bodyText.slice(0, 5000),
+              });
+              await context.close();
+            }
+
+            fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify(results, null, 2));
+            console.log(JSON.stringify(results.map(r => ({
+              name: r.name,
+              beforeUrl: r.beforeUrl,
+              clicked: r.clicked,
+              finalUrl: r.finalUrl,
+              marker: r.javascriptMarker,
+              externalRequestObserved: r.externalRequestObserved,
+              navigationError: r.navigationError,
+            })), null, 2));
+            await browser.close();
+          })().catch(err => {
+            console.error(err);
+            process.exit(1);
+          });
+          JS
+          cd "$RUNNER_TEMP"
+          node "$RUNNER_TEMP/check-returnurl.js"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/deribit-returnurl.tgz" deribit-returnurl
+
+      - name: Upload browser evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-returnurl-browser-check
+          path: ${{ runner.temp }}/deribit-returnurl.tgz
+          retention-days: 1
+          if-no-files-found: error
