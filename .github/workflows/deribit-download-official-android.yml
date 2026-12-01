@@ -1,0 +1,37 @@
+name: Collect official Deribit Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/deribit-download-official-android.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download and fingerprint official APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          URL='https://statics.deribit.com/files/deribit-318.apk'
+          curl -fL --retry 2 --connect-timeout 15 --max-time 300 \
+            -A 'HackerOne-Security-Research/argareksapatii (official public mobile artifact)' \
+            "$URL" -o "$RUNNER_TEMP/deribit-318.apk"
+          file "$RUNNER_TEMP/deribit-318.apk"
+          sha256sum "$RUNNER_TEMP/deribit-318.apk" | tee "$RUNNER_TEMP/deribit-318.apk.sha256"
+          stat -c 'size=%s' "$RUNNER_TEMP/deribit-318.apk"
+
+      - name: Upload public APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deribit-official-android-318
+          path: |
+            ${{ runner.temp }}/deribit-318.apk
+            ${{ runner.temp }}/deribit-318.apk.sha256
+          retention-days: 1
+          if-no-files-found: error
